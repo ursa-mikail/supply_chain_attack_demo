@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+# Stop and remove containers, volumes (database) and built images:  ./clean
+cd "$(dirname "$0")" || exit 1
+if docker compose version >/dev/null 2>&1; then DC="docker compose"; else DC="docker-compose"; fi
+$DC down -v --rmi local --remove-orphans
+echo "Cleaned: containers, database volume and images removed."

@@ -1,0 +1,535 @@
+[
+ {
+  "id": "core-breach",
+  "title": "Core infrastructure breach via a traditional software vulnerability",
+  "summary": "An old, internet-facing internal tool contains a classic injection flaw. One unvalidated input becomes a foothold, then lateral movement, then the crown jewels.",
+  "lessons": [
+   "Old, exposed software is the front door: inventory and patch it.",
+   "Never build queries by string concatenation: use parameterized queries.",
+   "A stolen low-privilege credential is only dangerous if it can reach far: least privilege and segmentation limit the blast radius.",
+   "Logs only help if someone is alerted: egress, admin-creation and query-volume anomalies were all visible."
+  ],
+  "steps": [
+   {
+    "phase": "Recon",
+    "side": "attack",
+    "title": "Attacker finds an outdated, exposed internal portal",
+    "actor": "attacker",
+    "mitre": "TA0043 Reconnaissance / T1595 Active Scanning",
+    "what": "Automated scanners sweep the internet and flag 'tools.examplecorp.test' running an old build of an internal ticketing portal. It was meant to be VPN-only but a firewall rule was left open after a migration.",
+    "malcode": null,
+    "weakness": {
+     "title": "Exposure (illustrative firewall rule)",
+     "lang": "text",
+     "code": "allow tcp 0.0.0.0/0 -> tools.examplecorp.test:443   # TEMP rule from migration, never removed",
+     "note": "A forgotten 'temporary' rule is how internal tools become internet-facing."
+    },
+    "signals": [
+     "Burst of 404/403 responses from one IP range",
+     "Unusual User-Agent strings hitting version-disclosing paths",
+     "Scanner fingerprints in the WAF log"
+    ],
+    "defense": [
+     "Maintain an asset inventory incl. what is internet-facing",
+     "Review firewall rules on a schedule; expire temporary rules",
+     "Hide version banners; rate-limit and alert on scanning"
+    ],
+    "log": {
+     "actor": "203.0.113.7",
+     "action": "HTTP_SCAN",
+     "severity": "low",
+     "detail": "412 requests in 60s to /admin, /login, /api/version from 203.0.113.7 (scanner UA)"
+    }
+   },
+   {
+    "phase": "Exploit",
+    "side": "attack",
+    "title": "A single unvalidated input changes the query's meaning",
+    "actor": "attacker",
+    "mitre": "T1190 Exploit Public-Facing Application",
+    "what": "The portal's search box builds its SQL by pasting user text into the query string. Attacker-controlled text can therefore close the string and add its own SQL. This is the classic injection weakness (OWASP A03).",
+    "weakness": {
+     "title": "Vulnerable pattern (illustrative)",
+     "lang": "go",
+     "code": "// VULNERABLE: user input concatenated into SQL\nq := \"SELECT id, title FROM tickets WHERE title LIKE '%\" + userInput + \"%'\"\nrows, _ := db.Query(q)",
+     "note": ""
+    },
+    "malcode": {
+     "title": "Malicious input  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "userInput = \"<<DEFANGED: text that closes the quote and appends attacker SQL>>\"\n# Real attacks vary; this placeholder intentionally does nothing.",
+     "note": "Not executable. In the real world this one string is the entire 'exploit'."
+    },
+    "fix": {
+     "title": "Fix: parameterized query",
+     "lang": "go",
+     "code": "// SAFE: input is passed as data, never as SQL\nrows, _ := db.Query(\n  \"SELECT id, title FROM tickets WHERE title LIKE $1\",\n  \"%\"+userInput+\"%\")",
+     "note": ""
+    },
+    "signals": [
+     "SQL syntax errors in the app log right before success",
+     "Quote / comment characters in search parameters (WAF rule hits)",
+     "Database query text that differs from known templates"
+    ],
+    "defense": [
+     "Parameterized queries / ORM bind variables everywhere",
+     "Input validation + WAF as defense in depth",
+     "SAST in CI to flag string-built SQL",
+     "Run the DB account with read-only rights where possible"
+    ],
+    "log": {
+     "actor": "203.0.113.7",
+     "action": "SQL_ANOMALY",
+     "severity": "high",
+     "detail": "GET /search?q=<<DEFANGED>> -> query text deviated from template tickets_search_v3"
+    }
+   },
+   {
+    "phase": "Foothold",
+    "side": "attack",
+    "title": "Application secrets are readable from the database",
+    "actor": "attacker",
+    "mitre": "T1552 Unsecured Credentials",
+    "what": "Because the app's DB account can read every table, the attacker finds a 'settings' table holding plaintext service credentials for internal systems.",
+    "weakness": {
+     "title": "Weak practice (illustrative)",
+     "lang": "sql",
+     "code": "SELECT key, value FROM app_settings;\n-- internal_admin_api_key | tok_EXAMPLE_NOT_REAL   (plaintext!)",
+     "note": ""
+    },
+    "malcode": {
+     "title": "Data-reading step  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "<<DEFANGED: injected query that lists the settings table>>",
+     "note": ""
+    },
+    "signals": [
+     "Query against app_settings from the web tier (never happens normally)",
+     "Unusually large result sets from the search endpoint"
+    ],
+    "defense": [
+     "Store secrets in a secrets manager, not in app tables",
+     "Separate DB roles: the web tier can't read the settings table",
+     "Rotate secrets; alert on first-use from new locations"
+    ],
+    "log": {
+     "actor": "svc-portal-db",
+     "action": "DB_READ_SENSITIVE",
+     "severity": "high",
+     "detail": "Web-tier role read table app_settings (first time in 180 days)"
+    }
+   },
+   {
+    "phase": "Escalate",
+    "side": "attack",
+    "title": "Stolen service key works across a flat internal network",
+    "actor": "attacker",
+    "mitre": "T1078 Valid Accounts / T1021 Remote Services",
+    "what": "The stolen key is accepted by the internal admin API, and nothing separates the portal's network segment from the core systems. The attacker pivots in.",
+    "weakness": {
+     "title": "Over-privilege (illustrative)",
+     "lang": "yaml",
+     "code": "service_account: svc-portal\nscopes: [\"*\"]        # should be: tickets:read\nnetwork: flat-prod   # no segmentation",
+     "note": ""
+    },
+    "malcode": {
+     "title": "Lateral move  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "<<DEFANGED: authenticated call to internal-admin API using the stolen key>>",
+     "note": ""
+    },
+    "signals": [
+     "Service account used from an unexpected source IP",
+     "Portal host initiating connections to admin subnets"
+    ],
+    "defense": [
+     "Least-privilege scopes per service account",
+     "Network segmentation: portal tier cannot reach core",
+     "Short-lived credentials bound to workload identity"
+    ],
+    "log": {
+     "actor": "svc-portal",
+     "action": "ADMIN_API_AUTH",
+     "severity": "high",
+     "detail": "internal-admin API accepted svc-portal key from portal host (never seen before)"
+    }
+   },
+   {
+    "phase": "Core access",
+    "side": "attack",
+    "title": "Attacker reaches core infrastructure and plants persistence",
+    "actor": "attacker",
+    "mitre": "T1136 Create Account / T1098 Account Manipulation",
+    "what": "With admin API reach, the attacker lists customer records and creates a hidden administrator account so they can return even after the original hole is patched.",
+    "malcode": {
+     "title": "Persistence step  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "<<DEFANGED: create admin user 'svc-backup2' with full rights>>",
+     "note": "Persistence is why patching alone is not remediation."
+    },
+    "signals": [
+     "New admin account created outside change window",
+     "Account with no owner / ticket reference"
+    ],
+    "defense": [
+     "Alert on every privileged-account creation",
+     "Require approval workflow for admin changes",
+     "Periodic access review for accounts nobody owns"
+    ],
+    "log": {
+     "actor": "svc-portal",
+     "action": "ADMIN_USER_CREATED",
+     "severity": "critical",
+     "detail": "New admin 'svc-backup2' created via API; no change ticket"
+    }
+   },
+   {
+    "phase": "Exfiltrate",
+    "side": "attack",
+    "title": "Customer data is staged and sent out",
+    "actor": "attacker",
+    "mitre": "T1041 Exfiltration Over C2 Channel",
+    "what": "Records are exported in bulk and sent to an attacker-controlled host over HTTPS, hoping to blend in with normal traffic.",
+    "malcode": {
+     "title": "Exfiltration  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "<<DEFANGED: bulk export of customer table -> https://attacker.invalid/drop>>",
+     "note": ""
+    },
+    "signals": [
+     "Gigabytes of egress from a host that normally sends KBs",
+     "Traffic to a never-before-seen domain"
+    ],
+    "defense": [
+     "Egress allow-listing / proxy for servers",
+     "DLP and volume-based egress alerts",
+     "Encrypt and tokenize sensitive columns so a dump is useless"
+    ],
+    "log": {
+     "actor": "portal-host-03",
+     "action": "EGRESS_SPIKE",
+     "severity": "critical",
+     "detail": "4.2 GB outbound to attacker.invalid in 11 min (baseline: 3 MB/day)"
+    }
+   },
+   {
+    "phase": "Detect",
+    "side": "defense",
+    "title": "The SIEM correlates the signals and pages on-call",
+    "actor": "soc-analyst",
+    "mitre": "Detection & response",
+    "what": "Individually each signal looked small. Correlated (scan -> SQL anomaly -> settings read -> new admin -> egress) they form an unmistakable chain. The audit trail lets analysts reconstruct exactly what happened and in what order.",
+    "malcode": null,
+    "signals": [
+     "Correlation rule: injection anomaly + new admin + egress within 1 hour"
+    ],
+    "defense": [
+     "Correlate across layers instead of alerting on single events",
+     "Keep tamper-evident, centralized logs (see the Audit tab!)"
+    ],
+    "log": {
+     "actor": "soc-analyst",
+     "action": "INCIDENT_DECLARED",
+     "severity": "info",
+     "detail": "SEV-1 declared. Containment started."
+    }
+   },
+   {
+    "phase": "Respond",
+    "side": "defense",
+    "title": "Contain, eradicate, and fix the root cause",
+    "actor": "incident-response",
+    "mitre": "Containment / Eradication / Recovery",
+    "what": "Block the egress, disable the rogue admin, rotate every secret that was readable, patch and parameterize the query, segment the network, then notify as required.",
+    "malcode": null,
+    "signals": [],
+    "defense": [
+     "Isolate affected hosts; revoke and rotate exposed secrets",
+     "Remove persistence (rogue accounts), then patch",
+     "Fix the class of bug (parameterize ALL queries), not just the instance",
+     "Post-incident review; add detections for each stage you missed"
+    ],
+    "log": {
+     "actor": "incident-response",
+     "action": "CONTAINMENT_COMPLETE",
+     "severity": "info",
+     "detail": "Egress blocked, svc-backup2 disabled, 14 secrets rotated, hotfix deployed"
+    }
+   }
+  ]
+ },
+ {
+  "id": "supply-chain-cicd",
+  "title": "Software supply-chain attack: compromised automation accounts and trusted CI/CD",
+  "summary": "An attacker hijacks a build-bot account, edits a trusted workflow, and makes the company's own pipeline hand over its release credentials, then ships a trojanized release.",
+  "lessons": [
+   "Automation accounts are real identities: protect and scope them like admins.",
+   "A trusted pipeline runs attacker-edited code with your secrets unless workflow changes are reviewed.",
+   "Long-lived release tokens are the prize: prefer short-lived, OIDC-issued credentials.",
+   "Publishing should be possible only from an approved, attested release workflow."
+  ],
+  "steps": [
+   {
+    "phase": "Foothold",
+    "side": "attack",
+    "title": "A long-lived automation token leaks",
+    "actor": "attacker",
+    "mitre": "T1078 Valid Accounts / T1552 Unsecured Credentials",
+    "what": "The 'release-bot' account has a long-lived personal access token. It was pasted into an old build log and a maintainer's laptop was phished. The attacker now holds a valid, trusted identity.",
+    "weakness": {
+     "title": "Leaked credential (fake)",
+     "lang": "text",
+     "code": "[old build log]\nRELEASE_BOT_TOKEN=tok_EXAMPLE_NOT_REAL   # long-lived, no expiry, org-wide scope",
+     "note": ""
+    },
+    "malcode": null,
+    "signals": [
+     "Bot login from a new ASN / country",
+     "Token used outside the CI runner IP ranges"
+    ],
+    "defense": [
+     "Short-lived tokens / OIDC instead of PATs",
+     "Secret scanning on repos AND build logs",
+     "Hardware-key 2FA for every human with access to bot credentials",
+     "IP allow-list for bot accounts"
+    ],
+    "log": {
+     "actor": "release-bot",
+     "action": "AUTH_NEW_LOCATION",
+     "severity": "medium",
+     "detail": "release-bot authenticated from 198.51.100.23 (never seen; expected: CI runners)"
+    }
+   },
+   {
+    "phase": "Abuse trust",
+    "side": "attack",
+    "title": "The bot's exemptions let a change skip review",
+    "actor": "attacker (as release-bot)",
+    "mitre": "T1098 Account Manipulation",
+    "what": "Branch protection exempts 'release-bot' so it can push release commits. The attacker pushes a change straight to a branch the pipeline trusts, with no human approval.",
+    "weakness": {
+     "title": "Over-trusted bot (illustrative)",
+     "lang": "yaml",
+     "code": "branch_protection:\n  require_reviews: 2\n  bypass_actors: [release-bot]   # <- the hole",
+     "note": ""
+    },
+    "malcode": null,
+    "signals": [
+     "Commit by a bot with no linked automation run",
+     "Direct push bypassing required reviews"
+    ],
+    "defense": [
+     "No bypass for bots on protected branches",
+     "CODEOWNERS requiring human review for .github/workflows/**",
+     "Alert on every bypass event"
+    ],
+    "log": {
+     "actor": "release-bot",
+     "action": "PROTECTION_BYPASS_PUSH",
+     "severity": "high",
+     "detail": "Direct push to ci/update-deps bypassed review; touched .github/workflows/release.yml"
+    }
+   },
+   {
+    "phase": "Tamper workflow",
+    "side": "attack",
+    "title": "The CI workflow file is quietly edited",
+    "actor": "attacker (as release-bot)",
+    "mitre": "T1195.002 Compromise Software Supply Chain",
+    "what": "A small, innocent-looking 'dependency update' commit adds one extra step to the release workflow. The step is the whole attack: it will run inside the trusted pipeline with access to its secrets.",
+    "malcode": {
+     "title": "Injected workflow step  (DEFANGED / inert)",
+     "lang": "yaml",
+     "code": "# .github/workflows/release.yml  (diff)\n   - name: Build\n     run: make build\n+  - name: \"update deps cache\"          # innocent-sounding name\n+    run: |\n+      echo \"<<DEFANGED: collect env secrets (RELEASE_TOKEN, SIGNING_KEY)>>\"\n+      echo \"<<DEFANGED: send to https://attacker.invalid/c>>\"\n   - name: Publish\n     run: make publish",
+     "note": "Real attacks hide behind benign names, base64, or a pulled-in third-party action. This version is inert text."
+    },
+    "fix": {
+     "title": "Hardened workflow",
+     "lang": "yaml",
+     "code": "permissions: { contents: read }        # least privilege\njobs:\n  publish:\n    environment: release               # requires human approval\n    steps:\n      - uses: actions/checkout@<full-commit-sha>   # pin by SHA\n      # auth via short-lived OIDC token, no stored secret",
+     "note": ""
+    },
+    "signals": [
+     "Workflow file changed by a bot account",
+     "New outbound network destinations in a build step",
+     "Step names that don't match the commit message"
+    ],
+    "defense": [
+     "Required review + CODEOWNERS on workflow files",
+     "Pin third-party actions by commit SHA",
+     "Egress filtering on build runners",
+     "Diff-scan workflows for new network calls"
+    ],
+    "log": {
+     "actor": "release-bot",
+     "action": "WORKFLOW_MODIFIED",
+     "severity": "high",
+     "detail": "release.yml gained step 'update deps cache' with 2 shell lines (unreviewed)"
+    }
+   },
+   {
+    "phase": "Trusted run",
+    "side": "attack",
+    "title": "The company's own pipeline executes the attacker's step",
+    "actor": "ci-runner (trusted)",
+    "mitre": "T1059 Command and Scripting Interpreter",
+    "what": "The next release build runs. Because it is the real, trusted workflow in the real repo, it is handed the release environment's secrets: registry token, signing key, cloud credentials. Nothing looks like an 'attack' to the platform; it is just CI doing what the YAML says.",
+    "weakness": {
+     "title": "Secrets available to every step (illustrative)",
+     "lang": "yaml",
+     "code": "env:\n  RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}   # job-wide: every step can read it\n  SIGNING_KEY:   ${{ secrets.SIGNING_KEY }}",
+     "note": ""
+    },
+    "malcode": null,
+    "signals": [
+     "Release build triggered by a bot-authored commit",
+     "Runner process list includes unexpected network tools"
+    ],
+    "defense": [
+     "Scope secrets to the single step that needs them",
+     "Separate 'build' (no secrets) from 'publish' (approved, secrets)",
+     "Environment protection rules with manual approval"
+    ],
+    "log": {
+     "actor": "ci-runner",
+     "action": "WORKFLOW_RUN_START",
+     "severity": "medium",
+     "detail": "release.yml run #1873 started on push by release-bot; secrets exposed to job"
+    }
+   },
+   {
+    "phase": "Steal secrets",
+    "side": "attack",
+    "title": "Release credentials leave the building",
+    "actor": "ci-runner (compromised step)",
+    "mitre": "T1041 Exfiltration / T1552.004 Private Keys",
+    "what": "The injected step reads the environment and sends the release token and signing key to the attacker. Logs may even mask the values, which does not stop network exfiltration.",
+    "malcode": {
+     "title": "Secret theft  (DEFANGED / inert)",
+     "lang": "text",
+     "code": "<<DEFANGED: read RELEASE_TOKEN, SIGNING_KEY from environment>>\n<<DEFANGED: HTTPS POST to attacker.invalid>>\n# Log masking hides values in logs. It does NOT block this.",
+     "note": ""
+    },
+    "signals": [
+     "Build step connecting to a domain never used by CI before",
+     "Unusually long step duration or extra DNS lookups"
+    ],
+    "defense": [
+     "Default-deny egress on runners",
+     "Short-lived OIDC credentials: a stolen token expires in minutes",
+     "Hardware-backed / keyless signing so there is no key to steal"
+    ],
+    "log": {
+     "actor": "ci-runner",
+     "action": "EGRESS_UNKNOWN_HOST",
+     "severity": "critical",
+     "detail": "Step 'update deps cache' sent 1.1 KB to attacker.invalid"
+    }
+   },
+   {
+    "phase": "Release abuse",
+    "side": "attack",
+    "title": "A trojanized version is published with the stolen token",
+    "actor": "attacker",
+    "mitre": "T1195.002 Compromise Software Supply Chain",
+    "what": "Using the stolen token from their own machine, the attacker publishes examplecorp-widgets 4.2.1 containing an install-time hook. It is correctly named, correctly numbered, and possibly signed with the stolen key.",
+    "malcode": {
+     "title": "Trojanized package hook  (DEFANGED / inert)",
+     "lang": "json",
+     "code": "{\n  \"name\": \"examplecorp-widgets\",\n  \"version\": \"4.2.1\",\n  \"scripts\": {\n    \"postinstall\": \"echo '<<DEFANGED: payload would run on every install>>'\"\n  }\n}",
+     "note": ""
+    },
+    "signals": [
+     "Publish event NOT originating from the release workflow",
+     "Package version with no build provenance / attestation",
+     "Publisher IP differs from CI"
+    ],
+    "defense": [
+     "Registry policy: publish only via trusted OIDC workflow identity",
+     "Require provenance attestations (SLSA) and verify them",
+     "Alert on publishes outside the release pipeline"
+    ],
+    "log": {
+     "actor": "198.51.100.23",
+     "action": "PACKAGE_PUBLISHED",
+     "severity": "critical",
+     "detail": "examplecorp-widgets@4.2.1 published with RELEASE_TOKEN from non-CI IP; no provenance"
+    }
+   },
+   {
+    "phase": "Downstream",
+    "side": "attack",
+    "title": "Customers' builds pull the poisoned update",
+    "actor": "downstream consumers",
+    "mitre": "Impact: supply-chain fan-out",
+    "what": "Projects with loose version ranges auto-upgrade to 4.2.1. One compromised release fans out to every consumer, which is why supply-chain attacks scale so well.",
+    "malcode": null,
+    "signals": [
+     "Spike in downloads of a brand-new patch version",
+     "Customers reporting unexpected install scripts"
+    ],
+    "defense": [
+     "Consumers: pin versions + lockfiles + integrity hashes",
+     "Delay adoption of brand-new releases (cool-down)",
+     "Disable install scripts by default where possible"
+    ],
+    "log": {
+     "actor": "registry",
+     "action": "DOWNLOAD_SPIKE",
+     "severity": "high",
+     "detail": "examplecorp-widgets@4.2.1: 9,400 downloads in 40 min (usual patch release: ~600)"
+    }
+   },
+   {
+    "phase": "Detect",
+    "side": "defense",
+    "title": "Audit trail exposes the chain of trust that was abused",
+    "actor": "security-team",
+    "mitre": "Detection",
+    "what": "Reviewing the audit trail in order: new-location bot login -> review bypass -> workflow edited -> unknown egress -> publish without provenance. Each event alone was explainable; the ordered, tamper-evident sequence is not.",
+    "malcode": null,
+    "signals": [
+     "Publish without provenance + workflow edit by bot within 24h"
+    ],
+    "defense": [
+     "Centralize CI/CD + registry + identity logs",
+     "Make logs tamper-evident (hash chain / WORM storage)"
+    ],
+    "log": {
+     "actor": "security-team",
+     "action": "INCIDENT_DECLARED",
+     "severity": "info",
+     "detail": "SEV-1: suspected supply-chain compromise of examplecorp-widgets"
+    }
+   },
+   {
+    "phase": "Respond",
+    "side": "defense",
+    "title": "Revoke, yank, rebuild trust",
+    "actor": "incident-response",
+    "mitre": "Containment / Recovery",
+    "what": "Revoke the token and the bot account, yank 4.2.1, rotate and revoke the signing key, publish an advisory, rebuild from a verified commit, then fix the pipeline design.",
+    "malcode": null,
+    "signals": [],
+    "fix": {
+     "title": "Target state (illustrative)",
+     "lang": "yaml",
+     "code": "bots:        no branch-protection bypass, IP-restricted, 2FA keys\nworkflows:   CODEOWNERS review, actions pinned by SHA\npublish:     OIDC short-lived creds, approval environment, provenance required\nrunners:     default-deny egress; secrets scoped to the one publishing step",
+     "note": ""
+    },
+    "defense": [
+     "Revoke/rotate everything the pipeline could read (assume all of it was taken)",
+     "Yank/deprecate the bad version; publish a security advisory",
+     "Rebuild and re-sign from a verified commit",
+     "Adopt the target-state controls above"
+    ],
+    "log": {
+     "actor": "incident-response",
+     "action": "REMEDIATION_COMPLETE",
+     "severity": "info",
+     "detail": "Token revoked, 4.2.1 yanked, signing key rotated, advisory GHSA-EXAMPLE published"
+    }
+   }
+  ]
+ }
+]

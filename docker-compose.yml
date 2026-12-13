@@ -1,0 +1,41 @@
+name: secdemo
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgres://demo:demo@db:5432/demo?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8485:8081"          # API  -> http://localhost:8485/api/health
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/api/health || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  web:
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8484:80"            # UI   -> http://localhost:8484
+
+volumes:
+  dbdata:
